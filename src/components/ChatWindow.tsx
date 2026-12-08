@@ -7,6 +7,8 @@ import {
   Code2,
   Lightbulb,
   Mail,
+  PauseCircle,
+  Pencil,
   RefreshCw,
   Sparkles,
   Terminal,
@@ -19,10 +21,17 @@ import type { ChatMessage as ChatMessageType, FeedbackVote } from "@/types/chat"
 interface ChatWindowProps {
   messages: ChatMessageType[];
   isLoading: boolean;
+  isStopped?: boolean;
+  editingMessageId: string | null;
   errorMessage: string | null;
   canRetry: boolean;
   onRetry: () => void;
   onDismissError: () => void;
+  onDismissStopped?: () => void;
+  onStopAndEdit?: () => void;
+  onStartEdit: (messageId: string) => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (messageId: string, newContent: string) => void;
   onSelectSuggestion: (prompt: string) => void;
   onFeedback: (messageId: string, vote: FeedbackVote) => void;
   onRegenerate: (messageId: string) => void;
@@ -38,10 +47,17 @@ const SUGGESTION_ICONS: Record<string, typeof Code2> = {
 export function ChatWindow({
   messages,
   isLoading,
+  isStopped = false,
+  editingMessageId,
   errorMessage,
   canRetry,
   onRetry,
   onDismissError,
+  onDismissStopped,
+  onStopAndEdit,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
   onSelectSuggestion,
   onFeedback,
   onRegenerate,
@@ -50,11 +66,15 @@ export function ChatWindow({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, isLoading, errorMessage]);
+  }, [messages.length, isLoading, isStopped, errorMessage]);
 
   const lastAssistantId = [...messages]
     .reverse()
     .find((msg) => msg.role === "assistant")?.id;
+
+  const lastUserId = [...messages]
+    .reverse()
+    .find((msg) => msg.role === "user")?.id;
 
   if (messages.length === 0 && !isLoading) {
     return (
@@ -136,16 +156,25 @@ export function ChatWindow({
   return (
     <div className="voxa-scroll flex-1 overflow-y-auto px-3 sm:px-6 py-6">
       <div className="mx-auto flex max-w-3xl flex-col gap-6">
-        {messages.map((message) => (
-          <ChatMessage
-            key={message.id}
-            message={message}
-            isLastAssistant={message.id === lastAssistantId}
-            isGenerating={isLoading}
-            onFeedback={onFeedback}
-            onRegenerate={onRegenerate}
-          />
-        ))}
+        {messages.map((message) => {
+          const isLastUser = message.id === lastUserId;
+          return (
+            <ChatMessage
+              key={message.id}
+              message={message}
+              isLastAssistant={message.id === lastAssistantId}
+              isLastUser={isLastUser}
+              isGenerating={isLoading}
+              isStopped={Boolean(isStopped && isLastUser)}
+              isEditing={editingMessageId === message.id}
+              onStartEdit={onStartEdit}
+              onCancelEdit={onCancelEdit}
+              onSaveEdit={onSaveEdit}
+              onFeedback={onFeedback}
+              onRegenerate={onRegenerate}
+            />
+          );
+        })}
 
         {isLoading && (
           <div className="flex items-start gap-3 sm:gap-3.5">
@@ -153,17 +182,68 @@ export function ChatWindow({
               <Sparkles className="h-3.5 w-3.5 animate-pulse" />
             </div>
             <div className="space-y-2 pt-1">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-slate-200">CYPHER</span>
                 <span className="text-[11px] text-slate-400">
-                  Thinking locally…
+                  Analyzing locally…
                 </span>
+                {onStopAndEdit && lastUserId && (
+                  <button
+                    type="button"
+                    onClick={onStopAndEdit}
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20 hover:text-indigo-200 transition-colors cursor-pointer"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    <span>Stop &amp; Edit prompt</span>
+                  </button>
+                )}
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-indigo-400/80 animate-bounce [animation-delay:-0.25s]" />
                 <span className="h-2 w-2 rounded-full bg-indigo-400/60 animate-bounce [animation-delay:-0.12s]" />
                 <span className="h-2 w-2 rounded-full bg-teal-400/70 animate-bounce" />
               </div>
+            </div>
+          </div>
+        )}
+
+        {isStopped && !isLoading && !errorMessage && editingMessageId === null && lastUserId && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <PauseCircle className="h-4 w-4 shrink-0 text-amber-300" />
+              <span className="text-xs sm:text-sm">
+                Execution stopped. Edit your prompt to revise and resend, or retry as-is.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onStartEdit(lastUserId)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/20 px-3 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/30 transition-colors cursor-pointer"
+              >
+                <Pencil className="h-3 w-3" />
+                <span>Edit prompt</span>
+              </button>
+              {canRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+              {onDismissStopped && (
+                <button
+                  type="button"
+                  onClick={onDismissStopped}
+                  aria-label="Dismiss stopped notice"
+                  className="rounded-lg p-1.5 text-amber-200/70 hover:bg-amber-500/15 hover:text-amber-100 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -175,6 +255,16 @@ export function ChatWindow({
               <span className="break-words">{errorMessage}</span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {canRetry && lastUserId && (
+                <button
+                  type="button"
+                  onClick={() => onStartEdit(lastUserId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                >
+                  <Pencil className="h-3 w-3" />
+                  <span>Edit</span>
+                </button>
+              )}
               {canRetry && (
                 <button
                   type="button"

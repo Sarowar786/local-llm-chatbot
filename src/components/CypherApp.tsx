@@ -65,9 +65,14 @@ export function CypherApp() {
   const [generatingConversationId, setGeneratingConversationId] = useState<
     string | null
   >(null);
+  const [stoppedConversationIds, setStoppedConversationIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<ConversationErrorState | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   const checkHealth = useCallback(async () => {
     setConnectionStatus("checking");
@@ -156,13 +161,24 @@ export function CypherApp() {
     }, 0);
   }, [activeMessages]);
 
+  const clearStoppedFor = useCallback((conversationId: string) => {
+    setStoppedConversationIds((prev) => {
+      if (!prev[conversationId]) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+  }, []);
+
   const runCompletion = useCallback(
     async (targetConversationId: string, conversationMessages: ChatMessage[]) => {
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      const requestId = ++activeRequestIdRef.current;
 
       setGeneratingConversationId(targetConversationId);
+      clearStoppedFor(targetConversationId);
       setErrorState(null);
 
       const contextMessages = buildContextWindowMessages(conversationMessages);
@@ -181,12 +197,20 @@ export function CypherApp() {
           signal: controller.signal,
         });
 
+        if (controller.signal.aborted || activeRequestIdRef.current !== requestId) {
+          return;
+        }
+
         if (!response.ok) {
           let errPayload: ChatApiErrorResponse | null = null;
           try {
             errPayload = (await response.json()) as ChatApiErrorResponse;
           } catch {
             // Non-JSON error response
+          }
+
+          if (controller.signal.aborted || activeRequestIdRef.current !== requestId) {
+            return;
           }
 
           const message =
@@ -206,6 +230,10 @@ export function CypherApp() {
         }
 
         const data = (await response.json()) as ChatApiSuccessResponse;
+        if (controller.signal.aborted || activeRequestIdRef.current !== requestId) {
+          return;
+        }
+
         if (!data || typeof data.content !== "string") {
           setErrorState({
             conversationId: targetConversationId,
@@ -238,7 +266,11 @@ export function CypherApp() {
         setConnectionStatus("connected");
         setConnectionDetails(undefined);
       } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
+        if (
+          controller.signal.aborted ||
+          activeRequestIdRef.current !== requestId ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
           return;
         }
 
@@ -249,15 +281,17 @@ export function CypherApp() {
             "Unable to reach the local chat service. Please check that Next.js and llama-server are running.",
         });
       } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
+        if (activeRequestIdRef.current === requestId) {
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          setGeneratingConversationId((current) =>
+            current === targetConversationId ? null : current
+          );
         }
-        setGeneratingConversationId((current) =>
-          current === targetConversationId ? null : current
-        );
       }
     },
-    [promptConfig, checkHealth]
+    [promptConfig, checkHealth, clearStoppedFor]
   );
 
   const sendMessage = useCallback(
@@ -303,6 +337,7 @@ export function CypherApp() {
       });
 
       setInput("");
+      setEditingMessageId(null);
       setActiveNav("chats");
       void runCompletion(targetId, updatedMessages);
     },
@@ -310,10 +345,112 @@ export function CypherApp() {
   );
 
   const handleStopGeneration = useCallback(() => {
+    const targetId = generatingConversationId;
+    activeRequestIdRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     setGeneratingConversationId(null);
+    if (targetId) {
+      setStoppedConversationIds((prev) => ({ ...prev, [targetId]: true }));
+    }
+  }, [generatingConversationId]);
+
+  const handleStartEditMessage = useCallback(
+    (messageId: string) => {
+      if (!activeConversation) return;
+      if (generatingConversationId !== null) {
+        handleStopGeneration();
+      }
+      setErrorState((prev) =>
+        prev?.conversationId === activeConversation.id ? null : prev
+      );
+      setEditingMessageId(messageId);
+    },
+    [activeConversation, generatingConversationId, handleStopGeneration]
+  );
+
+  const handleStopAndEdit = useCallback(() => {
+    if (!activeConversation) return;
+    if (generatingConversationId !== null) {
+      handleStopGeneration();
+    }
+    const lastUserMessage = [...activeConversation.messages]
+      .reverse()
+      .find((msg) => msg.role === "user");
+    if (lastUserMessage) {
+      setErrorState((prev) =>
+        prev?.conversationId === activeConversation.id ? null : prev
+      );
+      setEditingMessageId(lastUserMessage.id);
+    }
+  }, [activeConversation, generatingConversationId, handleStopGeneration]);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMessageId(null);
   }, []);
+
+  const handleSaveEditAndResend = useCallback(
+    (messageId: string, rawNewContent: string) => {
+      if (!activeConversation) return;
+
+      const trimmed = rawNewContent.trim();
+      if (!trimmed) return;
+
+      if (generatingConversationId !== null) {
+        handleStopGeneration();
+      }
+
+      const targetIndex = activeConversation.messages.findIndex(
+        (m) => m.id === messageId
+      );
+      if (targetIndex === -1) return;
+
+      const targetMessage = activeConversation.messages[targetIndex];
+      if (targetMessage.role !== "user") return;
+
+      const targetId = activeConversation.id;
+      const updatedMessages = activeConversation.messages
+        .slice(0, targetIndex + 1)
+        .map((msg, idx) =>
+          idx === targetIndex ? { ...msg, content: trimmed } : msg
+        );
+
+      const wasFirstPromptAutoTitle =
+        targetIndex === 0 &&
+        (activeConversation.title === "New Chat" ||
+          activeConversation.title ===
+            deriveConversationTitle(targetMessage.content));
+      const nextTitle = wasFirstPromptAutoTitle
+        ? deriveConversationTitle(trimmed)
+        : activeConversation.title;
+
+      setConversations((prev) => {
+        const mapped = prev.map((conv) =>
+          conv.id === targetId
+            ? {
+                ...conv,
+                title: nextTitle,
+                messages: updatedMessages,
+                updatedAt: Date.now(),
+              }
+            : conv
+        );
+        return mapped.sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+
+      setEditingMessageId(null);
+      clearStoppedFor(targetId);
+      setErrorState((prev) => (prev?.conversationId === targetId ? null : prev));
+      void runCompletion(targetId, updatedMessages);
+    },
+    [
+      activeConversation,
+      generatingConversationId,
+      handleStopGeneration,
+      clearStoppedFor,
+      runCompletion,
+    ]
+  );
 
   const handleRetry = useCallback(() => {
     if (!activeConversation || generatingConversationId !== null) return;
@@ -323,8 +460,10 @@ export function CypherApp() {
       activeConversation.messages[activeConversation.messages.length - 1];
     if (lastMsg.role !== "user") return;
 
+    clearStoppedFor(activeConversation.id);
+    setEditingMessageId(null);
     void runCompletion(activeConversation.id, activeConversation.messages);
-  }, [activeConversation, generatingConversationId, runCompletion]);
+  }, [activeConversation, generatingConversationId, clearStoppedFor, runCompletion]);
 
   const handleRegenerate = useCallback(
     (assistantMessageId: string) => {
@@ -351,9 +490,11 @@ export function CypherApp() {
         )
       );
 
+      setEditingMessageId(null);
+      clearStoppedFor(activeConversation.id);
       void runCompletion(activeConversation.id, precedingMessages);
     },
-    [activeConversation, generatingConversationId, runCompletion]
+    [activeConversation, generatingConversationId, clearStoppedFor, runCompletion]
   );
 
   const handleFeedback = useCallback(
@@ -378,6 +519,7 @@ export function CypherApp() {
   const handleNewChat = useCallback(() => {
     setActiveNav("chats");
     setErrorState(null);
+    setEditingMessageId(null);
 
     if (
       activeConversation &&
@@ -395,6 +537,7 @@ export function CypherApp() {
 
   const handleSelectConversation = useCallback((id: string) => {
     setActiveConversationId(id);
+    setEditingMessageId(null);
     setActiveNav("chats");
   }, []);
 
@@ -424,8 +567,10 @@ export function CypherApp() {
       });
 
       setErrorState((prev) => (prev?.conversationId === id ? null : prev));
+      clearStoppedFor(id);
+      setEditingMessageId(null);
     },
-    [activeConversationId, generatingConversationId, handleStopGeneration]
+    [activeConversationId, generatingConversationId, handleStopGeneration, clearStoppedFor]
   );
 
   const handleClearHistory = useCallback(() => {
@@ -434,6 +579,8 @@ export function CypherApp() {
     const fresh = createEmptyConversation();
     setConversations([fresh]);
     setActiveConversationId(fresh.id);
+    setStoppedConversationIds({});
+    setEditingMessageId(null);
     setErrorState(null);
     setActiveNav("chats");
   }, [handleStopGeneration]);
@@ -445,6 +592,7 @@ export function CypherApp() {
 
   const handleUseTemplate = useCallback(
     (templatePrompt: string) => {
+      setEditingMessageId(null);
       if (
         activeConversation &&
         activeConversation.messages.length === 0 &&
@@ -469,8 +617,14 @@ export function CypherApp() {
       ? errorState.message
       : null;
 
+  const isStoppedCurrent =
+    Boolean(activeConversation && stoppedConversationIds[activeConversation.id]) &&
+    !isGeneratingCurrent &&
+    activeMessages.length > 0 &&
+    activeMessages[activeMessages.length - 1].role === "user";
+
   const canRetry =
-    currentErrorMessage !== null &&
+    (currentErrorMessage !== null || isStoppedCurrent) &&
     activeMessages.length > 0 &&
     activeMessages[activeMessages.length - 1].role === "user" &&
     !isGeneratingCurrent;
@@ -519,10 +673,19 @@ export function CypherApp() {
             <ChatWindow
               messages={activeMessages}
               isLoading={isGeneratingCurrent}
+              isStopped={isStoppedCurrent}
+              editingMessageId={editingMessageId}
               errorMessage={currentErrorMessage}
               canRetry={canRetry}
               onRetry={handleRetry}
               onDismissError={() => setErrorState(null)}
+              onDismissStopped={() =>
+                activeConversation && clearStoppedFor(activeConversation.id)
+              }
+              onStopAndEdit={handleStopAndEdit}
+              onStartEdit={handleStartEditMessage}
+              onCancelEdit={handleCancelEdit}
+              onSaveEdit={handleSaveEditAndResend}
               onSelectSuggestion={(prompt) => sendMessage(prompt)}
               onFeedback={handleFeedback}
               onRegenerate={handleRegenerate}
@@ -532,6 +695,7 @@ export function CypherApp() {
               onChange={setInput}
               onSend={() => sendMessage(input)}
               onStop={handleStopGeneration}
+              onStopAndEdit={handleStopAndEdit}
               isLoading={isGeneratingCurrent}
               disabled={!isHydrated}
             />

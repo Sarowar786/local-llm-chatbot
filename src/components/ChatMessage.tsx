@@ -1,15 +1,18 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
+  ArrowUp,
   Check,
   Copy,
+  Pencil,
   RotateCcw,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  X,
 } from "lucide-react";
 import type { ChatMessage as ChatMessageType, FeedbackVote } from "@/types/chat";
 import { cn } from "@/lib/utils";
@@ -17,7 +20,13 @@ import { cn } from "@/lib/utils";
 interface ChatMessageProps {
   message: ChatMessageType;
   isLastAssistant: boolean;
+  isLastUser?: boolean;
   isGenerating: boolean;
+  isStopped?: boolean;
+  isEditing?: boolean;
+  onStartEdit?: (messageId: string) => void;
+  onCancelEdit?: () => void;
+  onSaveEdit?: (messageId: string, newContent: string) => void;
   onFeedback: (messageId: string, vote: FeedbackVote) => void;
   onRegenerate: (messageId: string) => void;
 }
@@ -90,10 +99,112 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+function UserMessageEditor({
+  initialContent,
+  onCancel,
+  onSave,
+}: {
+  initialContent: string;
+  onCancel: () => void;
+  onSave: (newContent: string) => void;
+}) {
+  const [draft, setDraft] = useState(initialContent);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+    containerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 52), 240);
+    el.style.height = `${nextHeight}px`;
+  }, [draft]);
+
+  const canSave = draft.trim().length > 0;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onCancel();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (canSave) {
+        onSave(draft);
+      }
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="flex w-full justify-end">
+      <div className="w-full max-w-[92%] sm:max-w-[82%] rounded-2xl border border-indigo-400/50 bg-[#161b26] p-3 shadow-[0_8px_28px_rgba(0,0,0,0.38)]">
+        <textarea
+          ref={textareaRef}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={handleKeyDown}
+          rows={2}
+          aria-label="Edit prompt"
+          placeholder="Edit your prompt..."
+          className="voxa-scroll max-h-[240px] min-h-[52px] w-full resize-none bg-transparent px-1.5 py-1 text-sm sm:text-[15px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
+        />
+
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5">
+          <span className="text-[11px] text-slate-500">
+            Enter to resend · Shift+Enter for new line · Esc to cancel
+          </span>
+          <div className="flex items-center gap-1.5 ml-auto">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-slate-300 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Cancel</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canSave}
+              onClick={() => onSave(draft)}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all",
+                canSave
+                  ? "bg-indigo-500 text-white shadow-[0_0_16px_rgba(99,102,241,0.3)] hover:bg-indigo-400 cursor-pointer"
+                  : "bg-white/[0.06] text-slate-500 cursor-not-allowed"
+              )}
+            >
+              <ArrowUp className="h-3.5 w-3.5 stroke-[2.25]" />
+              <span>Save &amp; Resend</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ChatMessage({
   message,
   isLastAssistant,
+  isLastUser = false,
   isGenerating,
+  isStopped = false,
+  isEditing = false,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
   onFeedback,
   onRegenerate,
 }: ChatMessageProps) {
@@ -110,8 +221,45 @@ export function ChatMessage({
   };
 
   if (message.role === "user") {
+    if (isEditing && onCancelEdit && onSaveEdit) {
+      return (
+        <UserMessageEditor
+          initialContent={message.content}
+          onCancel={onCancelEdit}
+          onSave={(newContent) => onSaveEdit(message.id, newContent)}
+        />
+      );
+    }
+
+    const alwaysShowEdit = (isGenerating && isLastUser) || isStopped;
+
     return (
-      <div className="flex w-full justify-end">
+      <div className="group flex w-full items-center justify-end gap-2">
+        {onStartEdit && (
+          <button
+            type="button"
+            onClick={() => onStartEdit(message.id)}
+            title={
+              isGenerating && isLastUser
+                ? "Stop execution and edit prompt"
+                : "Edit prompt"
+            }
+            aria-label={
+              isGenerating && isLastUser
+                ? "Stop execution and edit prompt"
+                : "Edit prompt"
+            }
+            className={cn(
+              "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.06] bg-[#161b26]/90 text-slate-400 hover:border-indigo-400/40 hover:bg-indigo-500/15 hover:text-indigo-200 transition-all cursor-pointer",
+              alwaysShowEdit
+                ? "opacity-100"
+                : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+            )}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+          </button>
+        )}
+
         <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-br-sm border border-white/[0.08] bg-[#1b2231] px-4 py-3 text-sm sm:text-[15px] leading-relaxed text-slate-100 shadow-sm">
           <p className="whitespace-pre-wrap break-words">{message.content}</p>
         </div>
